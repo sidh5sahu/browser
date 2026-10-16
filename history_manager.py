@@ -8,7 +8,7 @@ from datetime import datetime
 
 from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLineEdit,
                              QListWidget, QListWidgetItem, QPushButton, QLabel)
-from PyQt6.QtCore import Qt, QUrl
+from PyQt6.QtCore import Qt, QUrl, QTimer
 
 
 HISTORY_DIR = os.path.join(os.path.expanduser("~"), ".notrace")
@@ -21,6 +21,9 @@ class HistoryManager:
     def __init__(self):
         os.makedirs(HISTORY_DIR, exist_ok=True)
         self._entries = self._load()
+        self._save_timer = QTimer()
+        self._save_timer.setSingleShot(True)
+        self._save_timer.timeout.connect(self._save)
 
     # ── persistence ────────────────────────────────────────────
     def _load(self):
@@ -50,12 +53,19 @@ class HistoryManager:
         # keep max 5000 entries
         if len(self._entries) > 5000:
             self._entries = self._entries[:5000]
-        self._save()
+        # Batch rapid navigations instead of rewriting the full file per load.
+        self._save_timer.start(750)
+
+    def flush(self):
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+            self._save()
 
     def get_history(self):
         return list(self._entries)
 
     def clear_history(self):
+        self._save_timer.stop()
         self._entries.clear()
         self._save()
 

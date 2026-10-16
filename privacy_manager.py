@@ -1,4 +1,5 @@
 from PyQt6.QtWebEngineCore import QWebEngineProfile, QWebEngineSettings
+from ad_blocking import install_ad_scripts
 
 
 # ── Fingerprint-resistance JavaScript ────────────────────────────
@@ -88,6 +89,7 @@ ANTI_FINGERPRINT_JS = """
 def setup_privacy_profile() -> QWebEngineProfile:
     """Create a hardened, privacy-first browser profile."""
     profile = QWebEngineProfile()
+    install_ad_scripts(profile)
 
     # ─── 1. No persistent cookies ────────────────────────────
     profile.setPersistentCookiesPolicy(
@@ -123,8 +125,9 @@ def setup_privacy_profile() -> QWebEngineProfile:
     # Disable auto-loading of remote images in error pages (tracking pixels)
     settings.setAttribute(QWebEngineSettings.WebAttribute.ErrorPageEnabled, False)
 
-    # Disable PDF viewer plugin (attack surface reduction)
-    settings.setAttribute(QWebEngineSettings.WebAttribute.PdfViewerEnabled, False)
+    # Allow PDFs to be viewed directly in browser tabs.
+    settings.setAttribute(QWebEngineSettings.WebAttribute.PdfViewerEnabled, True)
+    settings.setAttribute(QWebEngineSettings.WebAttribute.PluginsEnabled, True)
 
     # Enable DNS prefetch blocking
     settings.setAttribute(QWebEngineSettings.WebAttribute.DnsPrefetchEnabled, False)

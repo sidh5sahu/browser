@@ -5,6 +5,7 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLineEdit,
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWebEngineCore import QWebEnginePage
 from PyQt6.QtCore import QUrl, Qt, QTimer
+from PyQt6 import sip
 import urllib.parse
 
 
@@ -79,6 +80,7 @@ class AIAggregatorWidget(QWidget):
         self.active_views = []       # list of (engine_dict, QWebEngineView)
         self.checkboxes = []         # list of (engine_dict, QCheckBox)
         self._pending_query = ""     # query to inject after page loads
+        self._query_version = 0
         self._build_ui()
 
     # ── UI Construction ────────────────────────────────────────
@@ -285,6 +287,10 @@ class AIAggregatorWidget(QWidget):
             if self.profile:
                 page = QWebEnginePage(self.profile, view)
                 view.setPage(page)
+            if engine.get('inject'):
+                view.loadFinished.connect(lambda ok, v=view:
+                    self._inject_query(v, self._pending_query, self._query_version)
+                    if ok and self._pending_query else None)
             c_layout.addWidget(view, stretch=1)
 
             self.grid_layout.addWidget(container, row, col)
@@ -301,6 +307,7 @@ class AIAggregatorWidget(QWidget):
             return
 
         self._pending_query = query
+        self._query_version += 1
         encoded = urllib.parse.quote(query)
 
         for engine, view in self.active_views:
@@ -311,19 +318,21 @@ class AIAggregatorWidget(QWidget):
                 view.setUrl(QUrl(url_str))
             else:
                 # Load homepage, then inject query via JS after page loads
-                view.setUrl(QUrl(url_template))
-                view.loadFinished.connect(
-                    lambda ok, v=view, q=query: self._inject_query(v, q) if ok else None
-                )
+                target = QUrl(url_template)
+                if view.url().host() == target.host() and not view.page().isLoading():
+                    self._inject_query(view, query, self._query_version)
+                else:
+                    view.setUrl(target)
 
-    def _inject_query(self, view, query):
+    def _inject_query(self, view, query, version):
         """Inject the query into the chat input of the loaded page."""
         safe_query = urllib.parse.quote(query)
         js = INJECT_JS % safe_query
 
         # Try injection after a short delay to let SPA frameworks render
         def try_inject():
-            view.page().runJavaScript(js)
+            if not sip.isdeleted(view) and version == self._query_version:
+                view.page().runJavaScript(js)
 
         # Try at 1s, 2s, and 3s to handle slow-loading SPAs
         QTimer.singleShot(1000, try_inject)

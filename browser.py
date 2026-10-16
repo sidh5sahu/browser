@@ -1,10 +1,10 @@
 import sys
 import urllib.parse
-from PyQt6.QtCore import QUrl, QSize, Qt, QTimer
+from PyQt6.QtCore import QUrl, QSize, Qt, QTimer, QSettings
 from PyQt6.QtWidgets import (QMainWindow, QToolBar, QLineEdit, QTabWidget,
                              QVBoxLayout, QWidget, QPushButton, QComboBox,
-                             QLabel, QMenu, QMessageBox)
-from PyQt6.QtGui import QIcon, QAction
+                             QLabel, QMenu, QMessageBox, QApplication)
+from PyQt6.QtGui import QIcon, QAction, QKeySequence
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
 from interceptor import TrackingInterceptor
@@ -34,14 +34,6 @@ ENGINE_HOME = {
     "Brave":      "https://search.brave.com",
 }
 
-# Pages to preload in the background for instant access
-PRELOAD_URLS = [
-    "https://www.google.com",
-    "https://grok.com/",
-    "https://chatgpt.com/",
-]
-
-
 class NoTracePage(QWebEnginePage):
     """Custom page that handles createWindow for right-click 'Open in New Tab/Window'."""
 
@@ -53,22 +45,7 @@ class NoTracePage(QWebEnginePage):
         """Called when a page wants to open a new tab/window (right-click, target=_blank, etc.)."""
         if self.browser_app is None:
             return None
-        # Create a new tab with a blank page
-        new_browser = QWebEngineView()
-        new_page = NoTracePage(self.profile(), new_browser, browser_app=self.browser_app)
-        new_browser.setPage(new_page)
-
-        i = self.browser_app.tabs.addTab(new_browser, "New Tab")
-        self.browser_app.tabs.setCurrentIndex(i)
-
-        new_browser.urlChanged.connect(
-            lambda qurl, b=new_browser: self.browser_app.update_url_bar(qurl, b)
-        )
-        new_browser.loadFinished.connect(
-            lambda _, b=new_browser: self.browser_app._on_page_loaded(b)
-        )
-
-        return new_page
+        return self.browser_app.add_new_tab(QUrl('about:blank'), 'New Tab').page()
 
 
 class BrowserApp(QMainWindow):
@@ -77,7 +54,8 @@ class BrowserApp(QMainWindow):
         self.profile = profile
         self.history_manager = HistoryManager()
         self.bookmark_manager = BookmarkManager()
-        self.preloaded_pages = {}  # url -> QWebEnginePage (background cache)
+        self.preferences = QSettings('NoTrace', 'Browser')
+        self.closed_tabs = []
 
         # Set up Interceptor for ad/tracking blocking
         self.interceptor = TrackingInterceptor()
@@ -90,6 +68,7 @@ class BrowserApp(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
         self.tabs.setTabsClosable(True)
+        self.tabs.setMovable(True)
         self.tabs.tabCloseRequested.connect(self.close_tab)
         self.tabs.currentChanged.connect(self.tab_changed)
         self.setCentralWidget(self.tabs)
@@ -109,7 +88,7 @@ class BrowserApp(QMainWindow):
             }
             QToolButton:hover { background: #45475a; color: #f5c2e7; }
         """)
-        add_tab_btn.clicked.connect(lambda: self.add_new_tab(QUrl(self._home_url()), "New Tab"))
+        add_tab_btn.clicked.connect(lambda: self.add_new_tab())
         self.tabs.setCornerWidget(add_tab_btn, Qt.Corner.TopRightCorner)
 
         # ── Navigation Bar ──
@@ -196,7 +175,9 @@ class BrowserApp(QMainWindow):
         # ── Search engine selector ──
         self.engine_combo = QComboBox()
         self.engine_combo.addItems(list(SEARCH_ENGINES.keys()))
-        self.engine_combo.setCurrentText("Google")
+        self.engine_combo.setCurrentText(self.preferences.value('search_engine', 'Google'))
+        self.engine_combo.currentTextChanged.connect(
+            lambda engine: self.preferences.setValue('search_engine', engine))
         self.engine_combo.setToolTip("Default search engine")
         self.engine_combo.setStyleSheet("""
             QComboBox {
@@ -239,6 +220,9 @@ class BrowserApp(QMainWindow):
 
         self.settings_menu.addAction("🤖  AI Hub", self.add_ai_hub_tab)
         self.settings_menu.addAction("🪟  Split View", self.add_split_tab)
+        self.settings_menu.addAction('▶  Media Player', self.add_media_tab)
+        self.settings_menu.addAction('📖  Document Reader & Read Aloud', self.add_document_tab)
+        self.settings_menu.addAction('🔊  Read This Webpage', self.read_webpage)
         self.settings_menu.addSeparator()
         self.settings_menu.addAction("⭐  Bookmarks", self.open_bookmark_dialog)
         self.settings_menu.addAction("📜  History", self.open_history_dialog)
@@ -251,25 +235,102 @@ class BrowserApp(QMainWindow):
 
         self.settings_btn.setMenu(self.settings_menu)
         self.nav_bar.addWidget(self.settings_btn)
+        self._build_find_bar()
+        self._install_actions()
+        self.statusBar().showMessage('Ready')
+        self.add_new_tab()
 
-        # ── Initial Tab (just home page, no AI Hub auto-open) ──
-        self.add_new_tab(QUrl(self._home_url()), "Home")
+    def _build_find_bar(self):
+        self.find_bar = QToolBar('Find in page', self)
+        self.find_bar.setMovable(False)
+        self.addToolBar(Qt.ToolBarArea.BottomToolBarArea, self.find_bar)
+        self.find_input = QLineEdit()
+        self.find_input.setPlaceholderText('Find in page…')
+        self.find_input.textChanged.connect(lambda _: self.find_text())
+        self.find_input.returnPressed.connect(self.find_text)
+        self.find_bar.addWidget(self.find_input)
+        self.find_bar.addAction('Previous', lambda: self.find_text(True))
+        self.find_bar.addAction('Next', self.find_text)
+        self.find_bar.addAction('Close', self.hide_find)
+        self.find_bar.hide()
 
-        # ── Background preloading ──
-        self._start_preloading()
+    def _install_actions(self):
+        actions = [
+            ('New Tab', ['Ctrl+T'], lambda: self.add_new_tab()),
+            ('Close Tab', ['Ctrl+W'], lambda: self.close_tab(self.tabs.currentIndex())),
+            ('Reopen Closed Tab', ['Ctrl+Shift+T'], self.reopen_closed_tab),
+            ('Find in Page', ['Ctrl+F'], self.show_find),
+            ('Zoom In', ['Ctrl++', 'Ctrl+='], lambda: self.change_zoom(0.1)),
+            ('Zoom Out', ['Ctrl+-'], lambda: self.change_zoom(-0.1)),
+            ('Reset Zoom', ['Ctrl+0'], lambda: self.change_zoom(reset=True)),
+            ('Full Screen', ['F11'], self.toggle_fullscreen),
+            ('Bookmark Page', ['Ctrl+D'], self.toggle_bookmark),
+            ('History', ['Ctrl+H'], self.open_history_dialog),
+            ('Reload', ['Ctrl+R', 'F5'], lambda: self._browser_action('reload')),
+            ('Stop Loading', ['Escape'], self.stop_loading),
+            ('Focus Address Bar', ['Ctrl+L', 'Alt+D'], self.focus_address),
+            ('Next Tab', ['Ctrl+Tab'], lambda: self.cycle_tab(1)),
+            ('Previous Tab', ['Ctrl+Shift+Tab'], lambda: self.cycle_tab(-1)),
+            ('Back', ['Alt+Left'], lambda: self._browser_action('back')),
+            ('Forward', ['Alt+Right'], lambda: self._browser_action('forward')),
+        ]
+        tools = self.settings_menu.addMenu('Page & Tab Tools')
+        for title, shortcuts, callback in actions:
+            action = QAction(title, self)
+            action.setShortcuts([QKeySequence(key) for key in shortcuts])
+            action.triggered.connect(lambda checked=False, fn=callback: fn())
+            self.addAction(action)
+            tools.addAction(action)
 
-    # ── Background preloading ────────────────────────────────────
-    def _start_preloading(self):
-        """Preload frequently-used pages in background for instant access."""
-        for url in PRELOAD_URLS:
-            page = NoTracePage(self.profile, browser_app=self)
-            page.setUrl(QUrl(url))
-            self.preloaded_pages[url] = page
-        print(f"Background preloading {len(PRELOAD_URLS)} pages…")
+    def focus_address(self):
+        self.url_bar.setFocus()
+        self.url_bar.selectAll()
 
-    def _get_preloaded_page(self, url_str):
-        """Return a preloaded page if available, otherwise None."""
-        return self.preloaded_pages.pop(url_str, None)
+    def cycle_tab(self, step):
+        self.tabs.setCurrentIndex((self.tabs.currentIndex() + step) % self.tabs.count())
+
+    def _browser_action(self, method):
+        browser = self.current_browser()
+        if browser:
+            getattr(browser, method)()
+
+    def show_find(self):
+        self.find_bar.show()
+        self.find_input.setFocus()
+        self.find_input.selectAll()
+
+    def hide_find(self):
+        browser = self.current_browser()
+        if browser:
+            browser.findText('')
+        self.find_bar.hide()
+
+    def find_text(self, backward=False):
+        browser = self.current_browser()
+        if browser:
+            flags = QWebEnginePage.FindFlag.FindBackward if backward else QWebEnginePage.FindFlag(0)
+            browser.findText(self.find_input.text(), flags)
+
+    def change_zoom(self, delta=0, reset=False):
+        browser = self.current_browser()
+        if browser:
+            factor = 1.0 if reset else max(0.25, min(3.0, round(browser.zoomFactor() + delta, 2)))
+            browser.setZoomFactor(factor)
+            self.statusBar().showMessage(f'Zoom: {round(factor * 100)}%', 2000)
+
+    def toggle_fullscreen(self):
+        self.showNormal() if self.isFullScreen() else self.showFullScreen()
+
+    def stop_loading(self):
+        if self.find_bar.isVisible():
+            self.hide_find()
+        else:
+            self._browser_action('stop')
+
+    def reopen_closed_tab(self):
+        if self.closed_tabs:
+            url, title = self.closed_tabs.pop()
+            self.add_new_tab(QUrl(url), title) if url != 'about:blank' else self.add_new_tab()
 
     # ── Search helpers ───────────────────────────────────────────
     def _search_url(self):
@@ -320,29 +381,42 @@ class BrowserApp(QMainWindow):
             self.add_new_tab(QUrl(dlg.selected_url), "Loading…")
 
     # ── Tab helpers ──────────────────────────────────────────────
-    def add_new_tab(self, qurl, label="Blank"):
+    def add_new_tab(self, qurl=None, label="New Tab"):
         browser = QWebEngineView()
-        url_str = qurl.toString()
-
-        # Check for a preloaded page
-        preloaded = self._get_preloaded_page(url_str)
-        if preloaded:
-            preloaded.setParent(browser)
-            preloaded.browser_app = self  # wire up createWindow
-            browser.setPage(preloaded)
-        else:
-            page = NoTracePage(self.profile, browser, browser_app=self)
-            browser.setPage(page)
-            browser.setUrl(qurl)
+        page = NoTracePage(self.profile, browser, browser_app=self)
+        browser.setPage(page)
 
         i = self.tabs.addTab(browser, label)
         self.tabs.setCurrentIndex(i)
 
         browser.urlChanged.connect(lambda qurl, b=browser: self.update_url_bar(qurl, b))
-        browser.loadFinished.connect(lambda _, b=browser: self._on_page_loaded(b))
+        browser.loadFinished.connect(lambda ok, b=browser: self._on_page_loaded(b, ok))
+        browser.titleChanged.connect(lambda title, b=browser: self._update_tab_title(b, title))
+        browser.loadProgress.connect(lambda progress, b=browser:
+            self.statusBar().showMessage(f'Loading… {progress}%') if b == self.current_browser() else None)
+        if qurl is not None:
+            browser.setUrl(qurl)
+        else:
+            browser.setHtml('''<!doctype html><html><head><title>New Tab</title></head>
+                <body style="background:#1e1e2e;color:#cdd6f4;font-family:Arial;text-align:center;padding-top:15vh">
+                <h1>NoTrace</h1><p>Search or enter a website in the address bar.</p>
+                <p><a style="color:#89b4fa" href="https://www.youtube.com">YouTube</a> ·
+                <a style="color:#89b4fa" href="https://duckduckgo.com">DuckDuckGo</a> ·
+                <a style="color:#89b4fa" href="https://chatgpt.com">ChatGPT</a></p>
+                <p>Ctrl+T new tab · Ctrl+F find · Ctrl+Shift+T reopen tab</p></body></html>''', QUrl('about:blank'))
+            self.focus_address()
+        return browser
 
-    def _on_page_loaded(self, browser):
+    def _update_tab_title(self, browser, title):
         idx = self.tabs.indexOf(browser)
+        if idx >= 0:
+            self.tabs.setTabText(idx, (title or 'New Tab')[:30])
+            self.tabs.setTabToolTip(idx, title)
+
+    def _on_page_loaded(self, browser, ok=True):
+        idx = self.tabs.indexOf(browser)
+        if idx < 0:
+            return
         title = (browser.page().title() or "New Tab")[:30]
         self.tabs.setTabText(idx, title)
 
@@ -351,11 +425,13 @@ class BrowserApp(QMainWindow):
 
         # Save to history
         url = browser.url().toString()
-        self.history_manager.add_entry(url, browser.page().title() or url)
+        if ok and QUrl(url).scheme() in ('http', 'https'):
+            self.history_manager.add_entry(url, browser.page().title() or url)
 
         # Update bookmark icon
         if browser == self.current_browser():
             self._update_bookmark_icon()
+            self.statusBar().showMessage('Ready' if ok else 'Page could not be loaded')
 
     def add_ai_hub_tab(self):
         ai_hub = AIAggregatorWidget(profile=self.profile)
@@ -366,6 +442,29 @@ class BrowserApp(QMainWindow):
         split = SplitViewWidget(profile=self.profile)
         i = self.tabs.addTab(split, "🪟 Split View")
         self.tabs.setCurrentIndex(i)
+
+    def add_media_tab(self):
+        from media_player import MediaPlayerWidget
+        widget = MediaPlayerWidget()
+        self.tabs.setCurrentIndex(self.tabs.addTab(widget, 'Media Player'))
+        return widget
+
+    def add_document_tab(self):
+        from document_reader import DocumentReader
+        widget = DocumentReader()
+        self.tabs.setCurrentIndex(self.tabs.addTab(widget, 'Document Reader'))
+        return widget
+
+    def read_webpage(self):
+        browser = self.current_browser()
+        if browser:
+            # Capture the page before switching to the reader tab.
+            browser.page().toPlainText(self._read_page_text)
+
+    def _read_page_text(self, text):
+        reader = self.add_document_tab()
+        reader.text.setPlainText(text)
+        reader.read_aloud()
 
     def open_import_dialog(self):
         dlg = ImportDialog(parent=self)
@@ -380,29 +479,55 @@ class BrowserApp(QMainWindow):
         widget = self.tabs.currentWidget()
         if isinstance(widget, QWebEngineView):
             return widget
+        if widget:
+            views = widget.findChildren(QWebEngineView)
+            focus = QApplication.focusWidget()
+            for view in views:
+                if view == focus or (focus and view.isAncestorOf(focus)):
+                    widget.setProperty('active_browser', view)
+                    return view
+            active = widget.property('active_browser')
+            if active in views:
+                return active
+            if views:
+                return views[0]
         return None
 
     def close_tab(self, i):
-        if self.tabs.count() > 1:
-            self.tabs.removeTab(i)
+        widget = self.tabs.widget(i)
+        if widget is None:
+            return
+        if isinstance(widget, QWebEngineView):
+            self.closed_tabs.append((widget.url().toString() or 'about:blank', self.tabs.tabText(i)))
+            self.closed_tabs = self.closed_tabs[-20:]
+            widget.stop()
+        self.tabs.removeTab(i)
+        if hasattr(widget, 'stop'):
+            widget.stop()
+        widget.deleteLater()
+        if not self.tabs.count():
+            self.add_new_tab()
 
     def update_url_bar(self, q, browser=None):
         if browser != self.current_browser():
             return
-        self.url_bar.setText(q.toString())
+        self.url_bar.setText('' if q.toString() == 'about:blank' else q.toString())
         self.url_bar.setCursorPosition(0)
         self._update_bookmark_icon()
 
     def tab_changed(self, i):
         browser = self.current_browser()
         if browser:
-            self.url_bar.setText(browser.url().toString())
+            url = browser.url().toString()
+            self.url_bar.setText('' if url == 'about:blank' else url)
         else:
             self.url_bar.setText("")
         self._update_bookmark_icon()
 
     def navigate_to_url(self):
-        url = self.url_bar.text()
+        url = self.url_bar.text().strip()
+        if not url:
+            return
         if not url.startswith("http"):
             if " " in url or "." not in url:
                 url = self._search_url().format(urllib.parse.quote(url))
@@ -447,6 +572,7 @@ class BrowserApp(QMainWindow):
         if reply == QMessageBox.StandardButton.Yes:
             self.profile.clearAllVisitedLinks()
             self.profile.clearHttpCache()
+            self.profile.cookieStore().deleteAllCookies()
             self.history_manager.clear_history()
             self.interceptor.reset_stats()
             self._update_shield_badge()
@@ -463,3 +589,11 @@ class BrowserApp(QMainWindow):
         """Open the DNS-over-HTTPS settings dialog."""
         dlg = DNSSettingsDialog(parent=self)
         dlg.exec()
+
+    def closeEvent(self, event):
+        for index in range(self.tabs.count()):
+            widget = self.tabs.widget(index)
+            if hasattr(widget, 'stop'):
+                widget.stop()
+        self.history_manager.flush()
+        super().closeEvent(event)

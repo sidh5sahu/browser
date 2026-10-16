@@ -1,6 +1,40 @@
 from PyQt6.QtWebEngineCore import QWebEngineUrlRequestInterceptor
 from PyQt6.QtCore import QUrl
 from adblockparser import AdblockRules
+from pathlib import Path
+from PyQt6.QtWebEngineCore import QWebEngineUrlRequestInfo
+import re
+from functools import lru_cache
+from urllib.parse import urlsplit
+
+
+class IndexedAdblockRules(AdblockRules):
+    """Match simple domain rules with a set instead of a huge regex."""
+
+    def __init__(self, rules):
+        self.blocked_hosts = set()
+        remaining = []
+        for rule in rules:
+            match = re.fullmatch(r'\|\|([a-zA-Z0-9.-]+)\^', rule)
+            if match:
+                self.blocked_hosts.add(match.group(1).lower())
+            else:
+                remaining.append(rule)
+        super().__init__(remaining)
+
+    def _is_blacklisted(self, url, options):
+        host = (urlsplit(url).hostname or '').lower()
+        while host:
+            if host in self.blocked_hosts:
+                return True
+            host = host.partition('.')[2]
+        return super()._is_blacklisted(url, options)
+
+    @lru_cache(maxsize=4096)
+    def matches_request(self, url, domain, resource, third_party):
+        options = {key: key == resource for key in self.rule_cls.BINARY_OPTIONS}
+        options.update({'domain': domain, 'third-party': third_party})
+        return self.should_block(url, options)
 
 # ── Comprehensive tracker / ad / malware blocklist ───────────────────
 # Covers: ads, analytics, social trackers, fingerprinting, malware beacons
@@ -136,15 +170,35 @@ class TrackingInterceptor(QWebEngineUrlRequestInterceptor):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.rules = AdblockRules(RAW_RULES)
+        filter_file = Path(__file__).parent / 'filters' / 'easylist.txt'
+        extra_rules = filter_file.read_text(encoding='utf-8').splitlines() if filter_file.exists() else []
+        network_rules = [r for r in extra_rules if r and not r.startswith(('!', '['))
+                         and not any(marker in r for marker in ('##', '#@#', '#?#', '#$#'))]
+        self.rules = IndexedAdblockRules(RAW_RULES + network_rules)
+        self.rule_count = len(self.rules.rules) + len(self.rules.blocked_hosts)
         self.blocked_count = 0
         self.blocked_domains = {}  # domain -> count
         self.https_upgrades = 0
-        print(f"Privacy Interceptor initialized with {len(RAW_RULES)} rules.")
+        print(f"Privacy Interceptor initialized with {self.rule_count} network rules.")
 
     def interceptRequest(self, info):
         url = info.requestUrl().toString()
         request_url = info.requestUrl()
+
+        # Supply request context so resource-type and domain filter rules work.
+        resource = info.resourceType().name.removeprefix('ResourceType').lower()
+        resource = {'subframe': 'subdocument', 'mainframe': 'document',
+                    'xhr': 'xmlhttprequest', 'favicon': 'image'}.get(resource, resource)
+        origin_host = info.firstPartyUrl().host()
+        target_host = request_url.host()
+        same_site = (origin_host == target_host or
+                     target_host.endswith('.' + origin_host) or
+                     origin_host.endswith('.' + target_host)) if origin_host and target_host else True
+        if self.rules.matches_request(url, origin_host, resource, not same_site):
+            info.block(True)
+            self.blocked_count += 1
+            self.blocked_domains[target_host] = self.blocked_domains.get(target_host, 0) + 1
+            return
 
         # ── HTTPS & WSS Upgrade ─────────────────────────────────────
         # Automatically upgrade ALL http:// and ws:// requests to https:// and wss://
@@ -163,24 +217,12 @@ class TrackingInterceptor(QWebEngineUrlRequestInterceptor):
             return
 
         # ── Tracker Blocking ──────────────────────────────────
-        if self.rules.should_block(url):
-            info.block(True)
-            self.blocked_count += 1
-            # Track which domains are blocked
-            domain = request_url.host()
-            self.blocked_domains[domain] = self.blocked_domains.get(domain, 0) + 1
-            return
-
         # ── Privacy Headers ───────────────────────────────────
         # Do Not Track
         info.setHttpHeader(b"DNT", b"1")
         # Global Privacy Control (legally enforceable in CA & EU)
         info.setHttpHeader(b"Sec-GPC", b"1")
-        # Sec-Fetch headers to prevent cross-site embedding attacks
-        info.setHttpHeader(b"Sec-Fetch-Dest", b"document")
-        info.setHttpHeader(b"Sec-Fetch-Mode", b"navigate")
-        info.setHttpHeader(b"Sec-Fetch-Site", b"none")
-        info.setHttpHeader(b"Sec-Fetch-User", b"?1")
+        # Chromium supplies accurate Sec-Fetch metadata for each resource.
 
     def reset_stats(self):
         """Reset all session statistics."""

@@ -101,8 +101,7 @@ class PrivacyDashboard(QDialog):
         # Total rules card
         rules_card = self._make_stat_card(
             "📋", "Active Rules",
-            str(len(self.interceptor.rules.raw_rules)) if hasattr(self.interceptor.rules, 'raw_rules')
-            else "100+",
+            str(self.interceptor.rule_count),
             "#f9e2af"
         )
         stats_grid.addWidget(rules_card, 1, 1)

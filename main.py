@@ -86,7 +86,6 @@ def main():
         "--disable-webrtc",                   # Disable WebRTC entirely to eliminate STUN/TURN leaks
         "--disable-dns-prefetch",             # Prevent pre-resolving domains which leaks visited sites
         "--disable-hyperlink-auditing",       # Disable <a ping> tracking
-        "--disable-http-cache",               # Prevent cache-based state tracking and side-channel sniffing
         "--disable-reading-from-canvas",      # Prevent canvas fingerprinting
         "--disable-remote-fonts",             # Prevent font tracking and CSS fingerprinting
         "--disable-webgl",                    # Disable WebGL to eliminate GPU-based tracking and fingerprinting
